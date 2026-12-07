@@ -1,0 +1,737 @@
+#!/usr/bin/env bash
+# Manage a Rave installed without Docker (deploy/lxc/install.sh): users,
+# administrators, updates, backups. The bare-metal counterpart of
+# deploy/stack/rave-stack. Run as root.
+#
+#   rave-admin adduser [--admin] <login>   add a user (asks for the password)
+#   rave-admin passwd <login>              set a new password
+#   rave-admin deluser <login>             remove a user, their mail and Rave data
+#   rave-admin list                        users with mail and Rave data sizes
+#   rave-admin admin [<login> on|off]      show or change the administrators
+#   rave-admin export <login> [file]       the user's home + Rave data as .tar.gz
+#   rave-admin restore <login>             undo a deletion made in the web
+#   rave-admin purge [<login>]             remove a user deleted in the web now
+#   rave-admin backup <dir>                a consistent copy of mail, users and data
+#   rave-admin update [<version>]          install a release (default: the latest)
+#   rave-admin rollback                    go back to the version before the update
+#   rave-admin status                      services, version, health
+#   rave-admin mailhomes [--fix]           prepare new users' mail homes
+#                                          (--fix: make existing ones group-readable)
+#
+# A login is the user's e-mail address in lower case (anna@example.com).
+# Options: --yes skips confirmations; --password-stdin reads the password
+# from standard input; --no-restart leaves Rave running as it is.
+set -euo pipefail
+
+REPO=henrikekblad/rave
+CONF_DIR=/etc/rave
+RAVE_ENV=$CONF_DIR/rave.env
+INSTALL_CONF=$CONF_DIR/install.conf
+DATA_DIR=/var/lib/rave
+MAIL_ROOT=/srv/vmail
+PASSWD=/etc/dovecot/auth/passwd
+OPT=/opt/rave
+BACKUPS=/var/backups/rave
+BIN=$OPT/current/bin/rav-email-server
+
+die() {
+  echo "rave-admin: $*" >&2
+  exit 1
+}
+note() { echo "rave-admin: $*" >&2; }
+
+usage() {
+  sed -n '6,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+[[ $EUID -eq 0 ]] || die "run as root"
+
+YES=0 PASSWORD_STDIN=0 ADMIN=0 RESTART=1 INSTALL_ONLY=0 FIX=0
+ARGS=()
+for a in "$@"; do
+  case $a in
+    --yes | -y) YES=1 ;;
+    --password-stdin) PASSWORD_STDIN=1 ;;
+    --admin) ADMIN=1 ;;
+    --no-restart) RESTART=0 ;;
+    --install-only) INSTALL_ONLY=1 ;;
+    --fix) FIX=1 ;;
+    -h | --help) usage ;;
+    -*) die "unknown option $a" ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+# The answers install.sh remembered (RAVE_DOMAIN, RAVE_PORT, RAVE_RELEASE_BASE...).
+RAVE_RELEASE_BASE_ENV=${RAVE_RELEASE_BASE:-}
+if [[ -r $INSTALL_CONF ]]; then
+  # shellcheck disable=SC1090
+  . "$INSTALL_CONF"
+fi
+RAVE_RELEASE_BASE=${RAVE_RELEASE_BASE_ENV:-${RAVE_RELEASE_BASE:-https://github.com/$REPO/releases/download}}
+RAVE_PORT=${RAVE_PORT:-3001}
+
+# --- Helpers ----------------------------------------------------------------
+
+# Rave's own command-line tools, as the rave user (the files they touch are its).
+rave_cli() {
+  [[ -x $BIN ]] || die "Rave is not installed ($BIN missing): rave-admin update"
+  runuser -u rave -- env DATA_DIR="$DATA_DIR" "$BIN" "$@"
+}
+
+# Rave's user directory helper: one JSON request on stdin. It hashes with
+# Dovecot's ARGON2ID parameters and edits the list under the same lock as
+# Rave itself (password changes and Administration in the web).
+directory() {
+  rave_cli user-directory passwd-file "$PASSWD"
+}
+
+check_login() {
+  local login=$1
+  [[ -n $login ]] || die "give the user's login (their e-mail address)"
+  [[ $login == "${login,,}" ]] || die "logins are lower case: use ${login,,}"
+  [[ $login =~ ^[a-z0-9][a-z0-9._%+-]*(@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)?$ ]] ||
+    die "'$login' is not a valid login (an e-mail address such as anna@example.com)"
+  [[ ${#login} -le 254 ]] || die "login too long"
+}
+
+logins() {
+  awk -F: 'NF && $1 !~ /^#/ { print $1 }' "$PASSWD"
+}
+
+user_exists() {
+  grep -qxF -- "$1" <<<"$(logins)"
+}
+
+read_password() {
+  local p1 p2
+  if ((PASSWORD_STDIN)); then
+    IFS= read -r p1 || true
+    p2=$p1
+  else
+    [[ -t 0 ]] || die "no terminal to ask for the password; use --password-stdin"
+    IFS= read -r -s -p "New password: " p1
+    echo >&2
+    IFS= read -r -s -p "Repeat it: " p2
+    echo >&2
+  fi
+  [[ $p1 == "$p2" ]] || die "the passwords differ"
+  [[ ${#p1} -ge 10 ]] || die "use at least 10 characters"
+  [[ $p1 != *$'\n'* && $p1 != *:* ]] || die "the password cannot contain ':' or a line break"
+  PASSWORD=$p1
+}
+
+# directory_request <op> <login> [password via $PASSWORD]: the password goes
+# through stdin, never onto a command line.
+directory_request() {
+  local op=$1 login=$2 rc=0
+  if [[ $op == add || $op == set_password ]]; then
+    printf '%s' "$PASSWORD" | jq -Rsc --arg op "$op" --arg u "$login" '{op: $op, username: $u, password: .}' | directory >/dev/null || rc=$?
+  else
+    jq -nc --arg op "$op" --arg u "$login" '{op: $op, username: $u}' | directory >/dev/null || rc=$?
+  fi
+  case $rc in
+    0) ;;
+    2) die "no user $login" ;;
+    4) die "$login exists already" ;;
+    *) die "the user list could not be changed (exit $rc)" ;;
+  esac
+}
+
+user_home() {
+  doveadm user -f home "$1"
+}
+
+rave_dir() {
+  rave_cli user-dir "$1"
+}
+
+# A home that may be removed: below the mail root, not the root itself.
+removable_home() {
+  [[ $1 == "$MAIL_ROOT"/?* && $1 != *..* ]]
+}
+
+restart_rave() {
+  if ((RESTART)) && systemctl is-active -q rave; then
+    systemctl restart rave
+    wait_healthy 60 || note "Rave did not answer after the restart (journalctl -u rave)"
+  fi
+}
+
+wait_healthy() {
+  local secs=$1
+  for _ in $(seq 1 "$secs"); do
+    curl -fsS -o /dev/null "http://127.0.0.1:$RAVE_PORT/api/health" 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+current_version() {
+  local t
+  t=$(readlink "$OPT/current" 2>/dev/null) || return 0
+  basename "$t"
+}
+
+previous_version() {
+  local t
+  t=$(readlink "$OPT/previous" 2>/dev/null) || return 0
+  basename "$t"
+}
+
+# --- Mail homes ----------------------------------------------------------------
+# Dovecot makes a new home and Maildir with mode 0700. Made beforehand with
+# 2750 (group vmail), every file Dovecot writes there is group-readable, so
+# Rave (in the vmail group) can read it for Administration → Export; it can
+# never write it (ReadOnlyPaths in rave.service).
+prepare_home() {
+  local login=$1 home="" try
+  # Dovecot looks at a changed user list at most once a second: a login
+  # added a moment ago may need another try.
+  for try in 1 2 3 4; do
+    home=$(user_home "$login" 2>/dev/null) && break
+    home=""
+    ((try < 4)) && sleep 1
+  done
+  [[ -n $home ]] || return 0
+  removable_home "$home" || return 0
+  [[ -e $home ]] && return 0
+  local d=$MAIL_ROOT rel=${home#"$MAIL_ROOT"/} part
+  local IFS=/
+  for part in $rel; do
+    d=$d/$part
+    [[ -d $d ]] || install -d -o vmail -g vmail -m 2750 "$d"
+  done
+  install -d -o vmail -g vmail -m 2750 "$home/Maildir"
+}
+
+cmd_mailhomes() {
+  local login home
+  while read -r login; do
+    [[ -n $login ]] || continue
+    prepare_home "$login"
+    if ((FIX)); then
+      home=$(user_home "$login" 2>/dev/null) || continue
+      removable_home "$home" && [[ -d $home ]] || continue
+      # Group read for what exists (not the Sieve scripts: those Rave reads
+      # through the doveadm API), and setgid directories for what comes.
+      find "$home" -path "$home/sieve" -prune -o -type d -exec chmod g+rxs {} + -o -type f -exec chmod g+r {} +
+      chgrp -R vmail "$home"
+      echo "Made $home group-readable."
+    fi
+  done < <(logins)
+}
+
+# --- Users ---------------------------------------------------------------------
+cmd_exists() {
+  check_login "${1:-}"
+  user_exists "$1"
+}
+
+cmd_adduser() {
+  local login=${1:-}
+  check_login "$login"
+  ! user_exists "$login" || die "$login already exists (rave-admin passwd $login to change the password)"
+  read_password
+  directory_request add "$login"
+  prepare_home "$login"
+  # Dovecot creates the folders now rather than at the first sign-in.
+  doveadm mailbox status -u "$login" messages INBOX >/dev/null
+  echo "Added $login (mail in $(user_home "$login")). They sign in to Rave with this address."
+  if ((ADMIN)); then
+    set_admin "$login" on
+  fi
+}
+
+cmd_passwd() {
+  local login=${1:-}
+  check_login "$login"
+  user_exists "$login" || die "no user $login (rave-admin list)"
+  read_password
+  directory_request set_password "$login"
+  echo "Password changed for $login."
+}
+
+# RAVE_ADMINS from rave.env (the last such line), one login per line.
+current_admins() {
+  [[ -f $RAVE_ENV ]] || return 0
+  sed -n 's/^[[:space:]]*RAVE_ADMINS[[:space:]]*=[[:space:]]*//p' "$RAVE_ENV" | tail -n 1 | tr -d "\"'\r" |
+    tr ',' '\n' | tr -d ' \t' | tr '[:upper:]' '[:lower:]' | sed '/^$/d'
+}
+
+set_admin() {
+  local login=$1 state=$2 list
+  [[ -f $RAVE_ENV ]] || die "no $RAVE_ENV (run install.sh)"
+  case $state in
+    on) list=$( (current_admins; echo "$login") | awk '!seen[$0]++' | paste -sd, -) ;;
+    off) list=$(current_admins | awk -v u="$login" '$0 != u' | paste -sd, -) ;;
+    *) die "admin <login> on|off" ;;
+  esac
+  local tmp
+  tmp=$(mktemp "$CONF_DIR/.rave.env.XXXXXX")
+  awk -v line="RAVE_ADMINS=$list" '
+    /^[[:space:]]*RAVE_ADMINS[[:space:]]*=/ { last = NR }
+    { lines[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) print (i == last ? line : lines[i])
+      if (!last) print line
+    }' "$RAVE_ENV" >"$tmp"
+  chmod 0600 "$tmp"
+  mv "$tmp" "$RAVE_ENV"
+  echo "Administrators: ${list:-(none)}."
+  restart_rave
+}
+
+cmd_admin() {
+  local login=${1:-} state=${2:-}
+  if [[ -z $login ]]; then
+    local admins
+    admins=$(current_admins)
+    echo "${admins:-No administrators (rave-admin admin <login> on)}"
+    return
+  fi
+  check_login "$login"
+  set_admin "$login" "$state"
+}
+
+cmd_list() {
+  local all login home msize rsize rdir
+  all=$(logins)
+  [[ -n $all ]] || {
+    echo "No users yet: rave-admin adduser <address>"
+    return
+  }
+  printf '%-40s %8s %8s  %s\n' LOGIN MAIL RAVE HOME
+  while read -r login; do
+    home=$(user_home "$login" 2>/dev/null || echo -)
+    msize=$([[ -d $home ]] && du -sh "$home" | cut -f1 || echo -)
+    rdir=$(rave_dir "$login")
+    rsize=$([[ -d $rdir ]] && du -sh "$rdir" | cut -f1 || echo -)
+    printf '%-40s %8s %8s  %s\n' "$login" "$msize" "$rsize" "$home"
+  done <<<"$all"
+  local pending
+  pending=$(rave_cli server-db pending)
+  if [[ -n $pending ]]; then
+    echo
+    echo "Deleted in the web (sign-in off, mail kept; rave-admin restore|purge <login>):"
+    printf '  %-38s %-10s  %s\n' LOGIN DELETED "PURGED AFTER"
+    while IFS=$'\t' read -r login deleted after; do
+      printf '  %-38s %-10s  %s\n' "$login" "$deleted" "$after"
+    done <<<"$pending"
+  fi
+}
+
+# Hold Rave still while its databases are copied: frozen (nobody is signed
+# out), or stopped where the freezer is not available.
+HELD=""
+hold_rave() {
+  systemctl is-active -q rave || return 0
+  if systemctl freeze rave 2>/dev/null; then HELD=freeze; else
+    systemctl stop rave
+    HELD=stop
+  fi
+}
+release_rave() {
+  case $HELD in
+    freeze) systemctl thaw rave ;;
+    stop) systemctl start rave ;;
+  esac
+  HELD=""
+}
+
+cmd_export() {
+  local login=${1:-} out=${2:-}
+  check_login "$login"
+  user_exists "$login" || die "no user $login (rave-admin list)"
+  out=${out:-rave-export-${login//@/_at_}-$(date +%Y%m%d-%H%M%S).tar.gz}
+  [[ ! -e $out ]] || die "$out already exists"
+  local home rdir tmp
+  home=$(user_home "$login")
+  rdir=$(rave_dir "$login")
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  echo "Exporting $login: mail from $home, Rave data from $rdir"
+  if [[ -d $home ]]; then tar -C "$home" -cf "$tmp/mail.tar" .; else tar -cf "$tmp/mail.tar" -T /dev/null; fi
+  hold_rave
+  if [[ -d $rdir ]]; then
+    tar -C "$rdir" -cf "$tmp/rave-data.tar" . || {
+      release_rave
+      die "copying Rave's data failed"
+    }
+  else
+    tar -cf "$tmp/rave-data.tar" -T /dev/null
+  fi
+  release_rave
+  printf 'login=%s\nmail_home=%s\nrave_dir=%s\nexported=%s\n' "$login" "$home" "$rdir" "$(date -Is)" >"$tmp/export-info.txt"
+  tar -C "$tmp" -czf "$out" export-info.txt mail.tar rave-data.tar
+  chmod 0600 "$out"
+  echo "Wrote $out ($(du -h "$out" | cut -f1))."
+}
+
+remove_user() {
+  local login=$1 home=$2 rdir=$3 record=$4
+  if user_exists "$login"; then directory_request delete "$login"; fi
+  user_exists "$login" && die "$login is still in the user list"
+  if [[ -n $home ]] && removable_home "$home"; then
+    rm -rf -- "$home"
+  fi
+  # Rave holds the user's database open: stop it while the directory goes.
+  local was_active=0
+  systemctl is-active -q rave && was_active=1
+  ((was_active)) && systemctl stop rave
+  case $rdir in
+    "$DATA_DIR"/????????????????????????????????????????????????????????????????) rm -rf -- "$rdir" ;;
+    *) note "not removing unexpected Rave directory $rdir" ;;
+  esac
+  rave_cli server-db "$record" "$login" >/dev/null
+  if ((was_active)); then
+    systemctl start rave
+    wait_healthy 60 || note "Rave did not answer after the restart (journalctl -u rave)"
+  fi
+  if grep -qxF -- "$login" <<<"$(current_admins)"; then
+    echo "$login is still an administrator: rave-admin admin $login off"
+  fi
+}
+
+cmd_deluser() {
+  local login=${1:-} home rdir answer
+  check_login "$login"
+  user_exists "$login" || die "no user $login (rave-admin list)"
+  home=$(user_home "$login")
+  rdir=$(rave_dir "$login")
+  echo "This removes $login:"
+  echo "  - the login from the user list"
+  if removable_home "$home"; then
+    echo "  - all their mail and filters: $home ($([[ -d $home ]] && du -sh "$home" | cut -f1 || echo empty))"
+  else
+    echo "  - (their mail in $home is kept: it is not a per-user directory)"
+  fi
+  echo "  - their Rave data (settings, connected accounts, search index): $rdir"
+  echo "Rave restarts for a moment; nobody else is signed out."
+  if ((!YES)); then
+    [[ -t 0 ]] || die "no terminal to confirm; use --yes"
+    read -r -p "Export their mail and Rave data first? [Y/n] " answer
+    [[ ${answer,,} == n* ]] || cmd_export "$login"
+    read -r -p "Type the login to remove it for good: " answer
+    [[ $answer == "$login" ]] || die "not removed"
+  fi
+  remove_user "$login" "$home" "$rdir" forget
+  echo "Removed $login."
+}
+
+is_pending() {
+  grep -qxF -- "$1" <<<"$(rave_cli server-db pending | cut -f1)"
+}
+
+cmd_restore() {
+  local login=${1:-}
+  check_login "$login"
+  is_pending "$login" || die "$login is not deleted (rave-admin list)"
+  user_exists "$login" || die "$login is no longer in the user list: it was purged"
+  directory_request enable "$login"
+  rave_cli server-db restore "$login" >/dev/null
+  systemctl restart rave
+  wait_healthy 60 || note "Rave did not answer after the restart (journalctl -u rave)"
+  echo "Restored $login: they can sign in again, with their mail as it was (Rave's settings start afresh)."
+}
+
+purge_one() {
+  local login=$1 home=""
+  if user_exists "$login"; then home=$(user_home "$login"); fi
+  remove_user "$login" "$home" "$(rave_dir "$login")" purged
+  echo "Purged $login."
+}
+
+cmd_purge() {
+  local login=${1:-} answer due
+  if [[ -n $login ]]; then
+    check_login "$login"
+    is_pending "$login" || die "$login is not deleted in the web (rave-admin deluser $login removes a user now)"
+    if ((!YES)); then
+      [[ -t 0 ]] || die "no terminal to confirm; use --yes"
+      read -r -p "Type the login to remove $login and all their mail for good: " answer
+      [[ $answer == "$login" ]] || die "not removed"
+    fi
+    purge_one "$login"
+    return
+  fi
+  due=$(rave_cli server-db pending --due | cut -f1)
+  [[ -n $due ]] || {
+    echo "Nobody's grace period is over (rave-admin list shows who is deleted)."
+    return
+  }
+  echo "Grace period over for:"
+  while read -r l; do echo "  $l"; done <<<"$due"
+  if ((!YES)); then
+    [[ -t 0 ]] || die "no terminal to confirm; use --yes"
+    read -r -p "Remove them and all their mail for good? [y/N] " answer
+    [[ ${answer,,} == y* ]] || die "nothing removed"
+  fi
+  while read -r login; do purge_one "$login"; done <<<"$due"
+}
+
+# --- Backup ----------------------------------------------------------------------
+cmd_backup() {
+  local dir=${1:-}
+  [[ -n $dir ]] || die "give a directory for the backup"
+  mkdir -p "$dir"
+  local out
+  out="$dir/rave-backup-$(date +%Y%m%d-%H%M%S)"
+  mkdir -m 0700 "$out"
+  local was_active=0
+  systemctl is-active -q rave && was_active=1
+  if ((was_active)); then
+    echo "Stopping Rave (fetching and sending pause; sessions are kept)..."
+    systemctl stop rave
+    trap 'systemctl start rave && wait_healthy 60' RETURN
+  fi
+  echo "Copying the user list, mailboxes, Rave data and settings to $out"
+  tar -C /etc/dovecot/auth -czf "$out/dovecot-auth.tar.gz" .
+  tar -C "$MAIL_ROOT" -czf "$out/mail.tar.gz" .
+  tar -C "$DATA_DIR" -czf "$out/rave-data.tar.gz" .
+  tar -C "$CONF_DIR" -czf "$out/etc-rave.tar.gz" .
+  echo "Done: $(du -sh "$out" | cut -f1) in $out"
+}
+
+# --- Updates -----------------------------------------------------------------------
+arch() {
+  local a
+  a=$(dpkg --print-architecture)
+  case $a in
+    amd64 | arm64) echo "$a" ;;
+    *) die "no Rave release for $a (amd64 and arm64 only)" ;;
+  esac
+}
+
+latest_version() {
+  local tag
+  tag=$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/$REPO/releases/latest" | jq -r '.tag_name // empty') ||
+    die "could not ask GitHub for the latest release (give a version: rave-admin update 1.2.3)"
+  [[ -n $tag ]] || die "GitHub named no latest release"
+  echo "${tag#v}"
+}
+
+# Download, check and unpack a release into /opt/rave/<version>.
+fetch_release() {
+  local ver=$1 a tarball tmp
+  a=$(arch)
+  tarball="rave_${ver}_linux_${a}.tar.gz"
+  tmp=$(mktemp -d)
+  echo "Downloading $tarball from $RAVE_RELEASE_BASE/v$ver/"
+  curl -fsSL --retry 3 -o "$tmp/$tarball" "$RAVE_RELEASE_BASE/v$ver/$tarball" || {
+    rm -rf "$tmp"
+    die "could not download $RAVE_RELEASE_BASE/v$ver/$tarball (is $ver a release?)"
+  }
+  curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$RAVE_RELEASE_BASE/v$ver/SHA256SUMS" || {
+    rm -rf "$tmp"
+    die "could not download SHA256SUMS for $ver"
+  }
+  # Exactly our file's line, checked: a SHA256SUMS without it is a failure.
+  grep -E "^[0-9a-f]{64}  \*?$tarball\$" "$tmp/SHA256SUMS" >"$tmp/sum" || {
+    rm -rf "$tmp"
+    die "SHA256SUMS of $ver has no line for $tarball"
+  }
+  (cd "$tmp" && sha256sum -c --quiet sum) || {
+    rm -rf "$tmp"
+    die "$tarball does not match SHA256SUMS: not installed"
+  }
+  local stage="$OPT/.unpack-$ver"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  tar -xzf "$tmp/$tarball" -C "$stage" --no-same-owner --no-same-permissions
+  rm -rf "$tmp"
+  local root="$stage/rave-$ver"
+  [[ -x $root/bin/rav-email-server && -f $root/share/rave/web/index.html ]] || {
+    rm -rf "$stage"
+    die "$tarball does not have rave-$ver/bin/rav-email-server and share/rave/web/"
+  }
+  chmod -R u=rwX,go=rX "$root"
+  # It must run here (glibc, architecture) before anything is switched.
+  local probe
+  probe=$(mktemp -d)
+  if ! DATA_DIR=$probe "$root/bin/rav-email-server" user-dir probe@example.com >/dev/null 2>&1; then
+    rm -rf "$stage" "$probe"
+    die "the $ver server does not run on this system"
+  fi
+  rm -rf "$probe"
+  rm -rf "${OPT:?}/$ver"
+  mv "$root" "$OPT/$ver"
+  rm -rf "$stage"
+  echo "Checked (SHA-256) and unpacked into $OPT/$ver"
+}
+
+# Point a symlink at a target atomically.
+relink() {
+  ln -sfn "$2" "$1.new"
+  mv -T "$1.new" "$1"
+}
+
+# Copy Rave's SQLite databases (with SQLite's backup API) while it is stopped.
+backup_databases() {
+  local dest=$1 f rel
+  mkdir -p "$dest"
+  chmod 0700 "$dest"
+  while IFS= read -r -d '' f; do
+    rel=${f#"$DATA_DIR"/}
+    mkdir -p "$dest/$(dirname "$rel")"
+    sqlite3 "$f" ".backup '$dest/$rel'"
+  done < <(find "$DATA_DIR" -maxdepth 2 -name '*.sqlite' -type f -print0)
+}
+
+restore_databases() {
+  local src=$1 f rel
+  while IFS= read -r -d '' f; do
+    rel=${f#"$src"/}
+    [[ $rel == meta ]] && continue
+    rm -f "$DATA_DIR/$rel-wal" "$DATA_DIR/$rel-shm"
+    install -o rave -g rave -m 0600 "$f" "$DATA_DIR/$rel"
+  done < <(find "$src" -name '*.sqlite' -type f -print0)
+}
+
+prune() {
+  local cur prev d
+  cur=$(current_version)
+  prev=$(previous_version)
+  for d in "$OPT"/*/; do
+    d=$(basename "$d")
+    [[ $d == "$cur" || $d == "$prev" || $d == current || $d == previous ]] && continue
+    rm -rf "${OPT:?}/$d"
+  done
+  # The last three database copies made before updates.
+  find "$BACKUPS" -maxdepth 1 -name 'pre-update-*' -type d -printf '%f\n' 2>/dev/null | sort | head -n -3 |
+    while read -r d; do rm -rf "${BACKUPS:?}/$d"; done
+}
+
+cmd_update() {
+  local ver=${1:-latest} cur asked
+  ver=${ver#v}
+  asked=$ver
+  [[ $ver == latest ]] && ver=$(latest_version)
+  [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || die "'$ver' is not a version (1.2.3)"
+  cur=$(current_version)
+  if [[ $ver == "$cur" && -x $OPT/$cur/bin/rav-email-server ]]; then
+    echo "Rave $ver is installed already."
+    return 0
+  fi
+  # Older than what runs: its database migrations are behind, so only on purpose.
+  if [[ -n $cur && $(printf '%s\n%s\n' "$ver" "$cur" | sort -V | head -n 1) == "$ver" ]]; then
+    [[ $asked == latest ]] && {
+      echo "Rave $cur is newer than the latest release ($ver); nothing to do."
+      return 0
+    }
+    ((YES)) || die "$ver is older than the running $cur: use rave-admin rollback (it restores the databases), or --yes to install it anyway"
+  fi
+  fetch_release "$ver"
+  if [[ -z $cur ]]; then
+    relink "$OPT/current" "$OPT/$ver"
+    echo "Installed Rave $ver."
+    if ((!INSTALL_ONLY)) && systemctl cat rave.service >/dev/null 2>&1; then
+      systemctl restart rave
+      wait_healthy 90 || die "Rave $ver does not answer (journalctl -u rave)"
+    fi
+    return 0
+  fi
+
+  local stamp backup was_active=0
+  stamp=$(date +%Y%m%d-%H%M%S)
+  backup="$BACKUPS/pre-update-$stamp-$cur-to-$ver"
+  systemctl is-active -q rave && was_active=1
+  echo "Stopping Rave $cur and copying its databases to $backup"
+  systemctl stop rave 2>/dev/null || true
+  backup_databases "$backup"
+  printf 'from=%s\nto=%s\nmade=%s\n' "$cur" "$ver" "$(date -Is)" >"$backup/meta"
+  relink "$OPT/previous" "$OPT/$cur"
+  relink "$OPT/current" "$OPT/$ver"
+  if ((INSTALL_ONLY)); then
+    echo "Switched to Rave $ver (previous: $cur)."
+    prune
+    return 0
+  fi
+  if ((was_active)) || systemctl is-enabled -q rave 2>/dev/null; then
+    systemctl start rave
+    if ! wait_healthy 90; then
+      note "Rave $ver did not answer within 90 s: going back to $cur"
+      systemctl stop rave || true
+      restore_databases "$backup"
+      relink "$OPT/current" "$OPT/$cur"
+      systemctl start rave
+      die "update to $ver failed; $cur is running again (journalctl -u rave)"
+    fi
+  fi
+  prune
+  echo "Updated Rave $cur → $ver. Go back with: rave-admin rollback"
+}
+
+cmd_rollback() {
+  local cur prev backup answer
+  cur=$(current_version)
+  prev=$(previous_version)
+  [[ -n $prev && -x $OPT/$prev/bin/rav-email-server ]] || die "no previous version to go back to"
+  [[ $prev != "$cur" ]] || die "the previous version is the current one"
+  backup=$(find "$BACKUPS" -maxdepth 1 -type d -name "pre-update-*-$prev-to-$cur" -printf '%f\n' 2>/dev/null | sort | tail -n 1)
+  echo "This goes back from Rave $cur to $prev."
+  if [[ -n $backup ]]; then
+    echo "Rave's databases return to the copy made before the update ($backup):"
+    echo "settings and cached data changed since then are lost; mail is not (it is in Dovecot)."
+  else
+    echo "No database copy from that update was found: $prev opens the current databases."
+  fi
+  if ((!YES)); then
+    [[ -t 0 ]] || die "no terminal to confirm; use --yes"
+    read -r -p "Go back? [y/N] " answer
+    [[ ${answer,,} == y* ]] || die "nothing changed"
+  fi
+  systemctl stop rave
+  [[ -n $backup ]] && restore_databases "$BACKUPS/$backup"
+  relink "$OPT/current" "$OPT/$prev"
+  relink "$OPT/previous" "$OPT/$cur"
+  systemctl start rave
+  wait_healthy 90 || die "Rave $prev does not answer (journalctl -u rave)"
+  echo "Rave $prev is running ($cur kept as the previous version: rave-admin update $cur goes forward again)."
+}
+
+cmd_status() {
+  local u
+  printf 'Rave:      %s (previous: %s)\n' "$(current_version)" "$(previous_version || true)"
+  for u in rave dovecot tika caddy rave-mailhomes.path; do
+    systemctl cat "$u" >/dev/null 2>&1 || continue
+    printf '%-10s %s\n' "${u%.service}:" "$(systemctl is-active "$u" || true)"
+  done
+  local health
+  if health=$(curl -fsS "http://127.0.0.1:$RAVE_PORT/api/health" 2>/dev/null); then
+    printf 'Health:    %s\n' "$(jq -r .status <<<"$health" 2>/dev/null || echo "$health")"
+  else
+    echo "Health:    no answer on port $RAVE_PORT"
+  fi
+  printf 'Users:     %s\n' "$(logins | wc -l)"
+  printf 'Admins:    %s\n' "$(current_admins | paste -sd, - || true)"
+  printf 'Address:   %s (%s)\n' "${RAVE_DOMAIN:-?}" "${RAVE_HTTPS:-?}"
+  printf 'Disk:      mail %s, Rave data %s\n' "$(du -sh "$MAIL_ROOT" 2>/dev/null | cut -f1)" "$(du -sh "$DATA_DIR" 2>/dev/null | cut -f1)"
+}
+
+cmd=${1:-}
+[[ $# -gt 0 ]] && shift
+case $cmd in
+  adduser) cmd_adduser "$@" ;;
+  passwd) cmd_passwd "$@" ;;
+  deluser) cmd_deluser "$@" ;;
+  list | users) cmd_list ;;
+  exists) cmd_exists "$@" ;;
+  admin) cmd_admin "$@" ;;
+  export) cmd_export "$@" ;;
+  restore) cmd_restore "$@" ;;
+  purge) cmd_purge "$@" ;;
+  backup) cmd_backup "$@" ;;
+  update) cmd_update "$@" ;;
+  rollback) cmd_rollback ;;
+  status) cmd_status ;;
+  mailhomes) cmd_mailhomes ;;
+  "" | help) usage ;;
+  *)
+    echo "rave-admin: unknown command $cmd" >&2
+    usage 1
+    ;;
+esac

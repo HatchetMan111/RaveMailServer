@@ -77,6 +77,25 @@ local-lvm lvmthin active 164626432 1048576 163577856
 local-templates dir active 104857600 1048576 103809024
 EOF
     echo 215 >"$HS/nextid"
+
+    # ── "GitHub" nachbilden: nur diese Dateien existieren dort ──────────────
+    # Wichtig: Upstream (henrikekblad/rave) hat deploy/lxc/SHA256SUMS NICHT.
+    # Genau daran ist der Live-Lauf am 2026-12-07 gescheitert; der Mock muss
+    # unbekannte Pfade deshalb mit 404 beantworten (mock-pct, curl-Zweig).
+    rm -rf "$HS/remote"; mkdir -p "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/payload" \
+        "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/rave-control" \
+        "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/units" \
+        "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/sudoers" \
+        "$HS/remote/HatchetMan111/RaveMailServer/main/control" \
+        "$HS/remote/henrikekblad/rave/v0.7.0/deploy/lxc"
+    cp "$ROOT/deploy/payload/SHA256SUMS" "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/payload/"
+    cp "$ROOT/deploy/rave-control/server.py" "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/rave-control/"
+    cp "$ROOT/deploy/units/rave-control.service" "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/units/"
+    cp "$ROOT/deploy/sudoers/rave-control" "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/sudoers/"
+    cp "$ROOT/control/dist.tar.gz" "$HS/remote/HatchetMan111/RaveMailServer/main/control/"
+    # Upstream-Payload: nur install.sh und rave-admin (kein SHA256SUMS!)
+    cp "$ROOT/harness/fixtures/upstream-install.sh" "$HS/remote/henrikekblad/rave/v0.7.0/deploy/lxc/install.sh"
+    cp "$ROOT/harness/fixtures/upstream-rave-admin" "$HS/remote/henrikekblad/rave/v0.7.0/deploy/lxc/rave-admin"
     : >"$HS/templates/debian-13-standard_13.1-2_amd64.tar.zst"
 }
 
@@ -98,15 +117,34 @@ echo "pve-manager/8.2.4/ab7c7b1b3e3f4b2b (running kernel: 6.8.12-2-pve)"
 EOF
 cat >"$HOSTBIN/curl" <<'EOF'
 #!/usr/bin/env bash
-# curl wird auf dem Host nur für den SSH-Key und den Release-Tag genutzt.
-for a in "$@"; do
-    case "$a" in
-        *api.github.com*releases/latest*)
-            [[ -f "$HARNESS_STATE/no_release" ]] && exit 22
-            echo '{"tag_name": "v0.7.0"}'; exit 0 ;;
-        *sshkey*) echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY harness@test"; exit 0 ;;
+# Host-curl: Release-Tag, SSH-Key UND Dateien, die der Installer direkt auf
+# dem Host lädt (sudo-Regel). Aufgelöst gegen $HARNESS_STATE/remote – nur was
+# dort liegt, existiert "auf GitHub"; alles andere ist ein 404 wie echt.
+out=""; url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        http*|*/main/*|*raw.githubusercontent*) url="$1"; shift ;;
+        *) shift ;;
     esac
 done
+case "$url" in
+    *api.github.com*releases/latest*)
+        [[ -f "$HARNESS_STATE/no_release" ]] && exit 22
+        echo '{"tag_name": "v0.7.0"}'; exit 0 ;;
+    *sshkey*) echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY harness@test"; exit 0 ;;
+    https://raw.githubusercontent.com/*)
+        rel=${url#https://raw.githubusercontent.com/}
+        if [ -f "$HARNESS_STATE/remote/$rel" ]; then
+            if [ -n "$out" ]; then cp "$HARNESS_STATE/remote/$rel" "$out"
+            else cat "$HARNESS_STATE/remote/$rel"; fi
+            echo "host-curl: 200 $rel" >>"$HARNESS_STATE/calls.log"
+            exit 0
+        fi
+        echo "host-curl: 404 $rel" >>"$HARNESS_STATE/calls.log"
+        echo "curl: (22) The requested URL returned error: 404" >&2
+        exit 22 ;;
+esac
 exit 0
 EOF
 # journalctl auf dem Host: nur für die Diagnose im Fehlerfall.
@@ -130,12 +168,30 @@ exec "$HOSTBIN/bash" "$SCRIPT" "$@"
 EOF
 chmod +x "$MK/runner.sh"
 
+cat >"$MK/runner-remote.sh" <<'EOF'
+#!/usr/bin/env bash
+# Wie runner.sh, aber mit einer Script-Kopie in $ONELINER_DIR (ohne ../deploy).
+set -u
+[[ -n "${RUNNER_PATH:-}" ]] && export PATH="$RUNNER_PATH" || export PATH="$HOSTBIN"
+if [[ "$EUID" != "0" ]]; then
+    exec /usr/bin/unshare -rm /usr/bin/setpriv --reuid 0 --regid 0 --keep-groups \
+        "$HOSTBIN/bash" "$0" "$@"
+fi
+exec "$HOSTBIN/bash" "$ONELINER_DIR/rave.sh" "$@"
+EOF
+chmod +x "$MK/runner-remote.sh"
+
+# Denselben Script-Text an einen Ort ohne Repo-Nachbarschaft kopieren.
+mkdir -p "$MK/oneliner"
+cp "$SCRIPT" "$MK/oneliner/rave.sh"
+
 # run_case [KEY=VAL…] -- args…   ; setzt LAST_RC, Ausgabe in $CUR_DIR/out.log
 LAST_RC=0
 run_case() {
     skip && { LAST_RC=0; return 0; }
     local out="$CUR_DIR/out.log" rc=0
     env -i HARNESS_STATE="$HS" MKROOT="$MOCKROOT" CT_IP=10.0.0.77 HOSTBIN="$HOSTBIN" SCRIPT="$SCRIPT" \
+        ONELINER_DIR="$MK/oneliner" \
         PATH="$HOSTBIN" HOME="$MOCKROOT" TERM=dumb \
         "$@" >"$out" 2>&1 || rc=$?
     LAST_RC=$rc
@@ -311,6 +367,36 @@ assert_out "FEHLSCHLAG"
 # Raves Installer darf nicht gestartet worden sein (der Aufruf selbst steht
 # im Log, aber es gab keine Ausführung: kein "Rave is installed.").
 assert_no_out "Rave 0.7.0 answers"
+
+t "Einzeiler-Betrieb (ohne Repo-Nachbarschaft): alles per curl"
+reset_state
+run_case timeout 120 "$MK/runner-remote.sh" --yes --id 236
+assert_exit 0 "$LAST_RC"
+assert_out "Payload übertragen und per SHA-256 geprüft"
+assert_out "Rave Control läuft"
+assert_calls 1 "deploy/rave-control/server.py"
+assert_calls 1 "control/dist.tar.gz"
+assert_calls 1 "deploy/sudoers/rave-control"
+
+t "Prüfsummen-Datei fehlt im Remote: Abbruch VOR dem Payload"
+reset_state
+# Genau die Live-Situation vom 2026-12-07: deploy/payload/SHA256SUMS ist
+# nicht erreichbar (damals 404, weil sie fälschlich vom Upstream-Tag kam).
+rm -f "$HS/remote/HatchetMan111/RaveMailServer/main/deploy/payload/SHA256SUMS"
+run_case timeout 90 "$MK/runner-remote.sh" --yes --id 234
+assert_exit 1 "$LAST_RC"
+assert_out "curl: (22)"
+assert_out "Prüfsummen-Datei fehlt"
+assert_no_out "Rave is installed."      # ungeprüfter Payload darf nie laufen
+assert_out "Container bleibt zum Nachsehen erhalten"
+
+t "Upstream-Tag fehlt: klare Meldung statt 404-Rätsel"
+reset_state
+rm -rf "$HS/remote/henrikekblad/rave/v0.7.0"
+run_case timeout 90 "$MK/runner-remote.sh" --yes --id 235
+assert_exit 1 "$LAST_RC"
+assert_out "Konnte install.sh nicht vom Upstream-Tag"
+assert_out "henrikekblad/rave/v0.7.0/deploy/lxc/install.sh"
 
 t "Health-Check schlägt fehl"
 reset_state

@@ -148,8 +148,10 @@ dump_container_diagnostics() {
     printf '\n%s── Container %s: Diagnose ──%s\n' "$DIM" "$CT_ID" "$NC" >&2
     pct status "$CT_ID" 2>&1 | sed 's/^/    /' >&2 || true
     local unit
+    local st
     for unit in rave dovecot tika rave-control; do
-        printf '    %-13s %s\n' "$unit:" "$(pct exec "$CT_ID" -- systemctl is-active "$unit" 2>/dev/null || echo unbekannt)" >&2
+        st=$(pct exec "$CT_ID" -- systemctl is-active "$unit" 2>/dev/null | head -n1)
+        printf '    %-13s %s\n' "$unit:" "${st:-unbekannt}" >&2
     done
     printf '\n%s── journalctl -u rave (letzte 25) ──%s\n' "$DIM" "$NC" >&2
     pct exec "$CT_ID" -- journalctl -u rave -n 25 --no-pager 2>/dev/null | sed 's/^/    /' >&2 || true
@@ -158,7 +160,7 @@ dump_container_diagnostics() {
     printf '\n%s── Health-Check (Port %s) ──%s\n' "$DIM" "$UI_PORT" "$NC" >&2
     pct exec "$CT_ID" -- curl -fsS --max-time 5 "http://127.0.0.1:$UI_PORT/api/health" 2>&1 |
         sed 's/^/    /' >&2 || printf '    keine Antwort auf /api/health\n' >&2
-    pct exec "$CT_ID" -- curl -fsS --max-time 5 -o /dev/null -w '    Web-UI: HTTP %%{http_code}\n' \
+    pct exec "$CT_ID" -- curl -fsS --max-time 5 -o /dev/null -w '    Web-UI: HTTP %{http_code}\n' \
         "http://127.0.0.1:$UI_PORT/" 2>&1 | sed 's/^/    /' >&2 || true
     printf '\n%s── Rave-Status ──%s\n' "$DIM" "$NC" >&2
     pct exec "$CT_ID" -- /usr/sbin/rave-admin status 2>/dev/null | sed 's/^/    /' >&2 || true
@@ -858,12 +860,16 @@ verify_ct_started() {
 push_payload() {
     msg_info "Übertrage Rave-Payload in den Container (gepinnt auf $PAYLOAD_TAG)"
     pct exec "$CT_ID" -- install -d -m 0700 /root/rave-payload
+    # NUR diese zwei Dateien liegen bei Upstream. Die Prüfsummen-Datei ist
+    # UNSERE (deploy/payload/SHA256SUMS) – upstream gibt es sie nicht, ein
+    # Mitladen endet in HTTP 404 (live passiert am 2026-12-07).
     local f
-    for f in install.sh rave-admin SHA256SUMS; do
+    for f in install.sh rave-admin; do
         # Aus dem Release-Tag, NICHT aus main: 0.x-Upstream kann sich ändern,
         # und ein laufender Einzeiler soll reproduzierbar installieren.
         run_log "curl $f" pct exec "$CT_ID" -- bash -c \
-            "curl -fsSL --retry 3 --max-time 120 -o /root/rave-payload/$f https://raw.githubusercontent.com/$UPSTREAM_OWNER/$UPSTREAM_REPO/$PAYLOAD_TAG/deploy/lxc/$f"
+            "curl -fsSL --retry 3 --max-time 120 -o /root/rave-payload/$f https://raw.githubusercontent.com/$UPSTREAM_OWNER/$UPSTREAM_REPO/$PAYLOAD_TAG/deploy/lxc/$f" ||
+            die_chain "Konnte $f nicht vom Upstream-Tag $PAYLOAD_TAG laden.\n  Prüfen: curl -I https://raw.githubusercontent.com/$UPSTREAM_OWNER/$UPSTREAM_REPO/$PAYLOAD_TAG/deploy/lxc/$f\n  Gibt es den Tag? https://github.com/$UPSTREAM_OWNER/$UPSTREAM_REPO/tags"
     done
     # Checksummen aus dem Checkout (main) – die Dateien selbst kommen vom Tag.
     local manifest
@@ -872,7 +878,8 @@ push_payload() {
         run_log "pct push SHA256SUMS" pct push "$CT_ID" "$manifest" /root/rave-payload/SHA256SUMS --perms 0700
     else
         run_log "curl SHA256SUMS" pct exec "$CT_ID" -- bash -c \
-            "curl -fsSL --retry 3 --max-time 60 -o /root/rave-payload/SHA256SUMS https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/$REPO_REF/deploy/payload/SHA256SUMS"
+            "curl -fsSL --retry 3 --max-time 60 -o /root/rave-payload/SHA256SUMS https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/$REPO_REF/deploy/payload/SHA256SUMS" ||
+            die_chain "Die Prüfsummen-Datei fehlt unter\n  https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/$REPO_REF/deploy/payload/SHA256SUMS\n  Ohne sie wird nichts installiert (der Payload würde ungeprüft laufen)."
     fi
     run_log "Payload-Checksummen prüfen" pct exec "$CT_ID" -- bash -c \
         'cd /root/rave-payload && sha256sum -c SHA256SUMS'
@@ -991,8 +998,10 @@ EOF
     if ((checkout)); then
         cp "$src/deploy/sudoers/rave-control" "$sfile"
     else
-        curl -fsSL --retry 3 -o "$sfile" "$raw_base/deploy/sudoers/rave-control"
+        curl -fsSL --retry 3 -o "$sfile" "$raw_base/deploy/sudoers/rave-control" ||
+            die_chain "Die sudo-Regel fehlt unter\n  $raw_base/deploy/sudoers/rave-control\n  Ohne sie könnte das Dashboard nichts steuern."
     fi
+    [[ -s "$sfile" ]] || die_chain "Die geladene sudo-Regel ist leer ($sfile)."
     run_log "pct push sudoers" pct push "$CT_ID" "$sfile" /etc/sudoers.d/rave-control --perms 0440
     if ! run_log "visudo -c" pct exec "$CT_ID" -- visudo -c; then
         pct exec "$CT_ID" -- rm -f /etc/sudoers.d/rave-control || true

@@ -128,7 +128,31 @@ case "$cmd" in
                 exit 0 ;;
             *"systemctl restart"*) exit 0 ;;
             *"installed"*) exit 0 ;;
-            *) exit 0 ;;
+            *"curl -fsS"*)
+                # Ein exec kann MEHRERE curl-Aufrufe enthalten ("; getrennt").
+                # Jedes Segment einzeln auflösen – wie eine echte Shell-Zeile.
+                rc=0
+                while IFS= read -r seg; do
+                    [[ "$seg" == *curl* ]] || continue
+                    url=$(/bin/grep -oE 'https://raw\.githubusercontent\.com/[^ "'"'"';]+' <<<"$seg" | head -n1)
+                    [[ -n "$url" ]] || continue
+                    rel=${url#https://raw.githubusercontent.com/}
+                    out=$(/bin/sed -n 's/.*-o \([^ ]*\).*/\1/p' <<<"$seg" | head -n1)
+                    if [[ -f "$HS/remote/$rel" ]]; then
+                        if [[ -n "$out" ]]; then
+                            mkdir -p "$(dirname "$out")"
+                            cp "$HS/remote/$rel" "$out"
+                        else
+                            cat "$HS/remote/$rel"
+                        fi
+                        echo "mock-curl: 200 $rel -> ${out:-stdout}" >>"$HS/calls.log"
+                    else
+                        echo "mock-curl: 404 $rel" >>"$HS/calls.log"
+                        echo "curl: (22) The requested URL returned error: 404" >&2
+                        rc=22
+                    fi
+                done < <(tr ';' '\n' <<<"$joined")
+                exit $rc ;;            *) exit 0 ;;
         esac ;;
     *)
         exit 0 ;;
