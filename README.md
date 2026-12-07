@@ -197,6 +197,28 @@ Version gepinnt: Raves Installer und `rave-admin` kommen aus dem Release-Tag
 0.x – ein ungeplantes Sprung-Update kann Konfiguration ändern. Neue Version:
 Tag und Hashes in `deploy/payload/` anheben, `harness/run.sh` laufen lassen.
 
+## Getestet
+
+- **92 Assertions in 22 Harness-Fällen** (`bash harness/run.sh`): Argumente,
+  Storage-Ranking (Thin-Pool vor `dir`, Rückfall ohne Thin-Pool), ID-Wahl,
+  Arch-Fallen, Fehlerkette, Idempotenz, `--force`, `--status`, `--update`,
+  `--uninstall`, Lauf ohne Terminal.
+- **Echter Debian-13-VM-Test** (QEMU, kein Mock): Raves Installer aus dem
+  gepinnten Release installiert, dann Reboot der VM. Danach:
+  `rave`, `dovecot`, `tika` **enabled** und **active**, Health
+  `{"status":"ok"}` (200), Web-UI HTTP 200, Benutzer und Mail erhalten,
+  Dovecot/Tika nur auf localhost gebunden, Rave auf `0.0.0.0:3001`.
+- **Rave Control im selben VM-Lauf**: Login mit Token, alle vier Dienste
+  grün, Benutzerliste mit `anna@example.com`, Logs, Speicher,
+  `restart-rave`-Aktion erfolgreich; `sudo -u ravecontrol sudo -n /bin/rm`
+  wird verweigert (nur die freigegebenen Befehle laufen).
+
+Live dabei gefundene und behobene Fehler: Token-Rechte (`0600` → `0640`,
+sonst kann der eigene Dienst ihn nicht lesen), `NoNewPrivileges` /
+`CapabilityBoundingSet` (machen `sudo` funktionslos), `overview`-Latenz
+4,8 s → 0,6 s, Pfad-Traversal im SPA-Fallback, `--force`-Reihenfolge,
+`pvesm`-Spalten und `pveam`-Spaltenparsing.
+
 ## Lizenz
 
 Dieser Installer: MIT. Rave selbst: MIT (henrikekblad/rave).
