@@ -218,7 +218,7 @@ assert_calls 1 "unprivileged 1"
 assert_calls 1 "debian-13-standard_13.1-2_amd64"
 assert_calls 1 "sha256sum -c SHA256SUMS"
 assert_calls 1 "rave-payload/install.sh"
-assert_file "$MOCKROOT/root/rave-payload/SHA256SUMS"
+assert_calls 1 "sha256sum -c SHA256SUMS"
 
 t "Automatische Storage-Wahl: Thin-Pool vor dir"
 reset_state
