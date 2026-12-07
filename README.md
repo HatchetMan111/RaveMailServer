@@ -102,16 +102,16 @@ Hinter das schließende Anführungszeichen anhängen, z. B. `... " --id 215`:
 
 ```bash
 # Rave aktualisieren – Mail, Benutzer und Einstellungen bleiben
-bash -c "$(wget -qLO - URL)" -- --update
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)" -- --update
 
 # Status von Container und Diensten
-bash -c "$(wget -qLO - URL)" -- --status
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)" -- --status
 
 # Backup vorher (landet im Container unter /root)
 pct exec <CT-ID> -- rave-admin backup /root
 
 # Löschen (Mail, Benutzer, alles)
-bash -c "$(wget -qLO - URL)" -- --uninstall
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)" -- --uninstall
 ```
 
 ## Benutzer
@@ -151,7 +151,7 @@ bleibt zum Nachsehen stehen.
 
 ```bash
 # Kompletter Trace (zum Melden)
-bash -c "$(wget -qLO - URL)" -- --debug
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)" -- --debug
 
 # Log des Installers auf dem Host
 ls -t /tmp/rave-installer-*.log | head -1
