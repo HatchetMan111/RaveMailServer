@@ -200,10 +200,12 @@ Tag und Hashes in `deploy/payload/` anheben, `harness/run.sh` laufen lassen.
 
 ## Getestet
 
-- **92 Assertions in 22 Harness-Fällen** (`bash harness/run.sh`): Argumente,
+- **106 Assertions in 25 Harness-Fällen** (`bash harness/run.sh`): Argumente,
   Storage-Ranking (Thin-Pool vor `dir`, Rückfall ohne Thin-Pool), ID-Wahl,
   Arch-Fallen, Fehlerkette, Idempotenz, `--force`, `--status`, `--update`,
-  `--uninstall`, Lauf ohne Terminal.
+  `--uninstall`, Lauf ohne Terminal — und der Einzeiler-Betrieb ohne
+  Repo-Checkout, bei dem **jeder** Fremdpfad mit 404 beantwortet wird
+  (so fiel auf, dass Upstream keine `SHA256SUMS` hat).
 - **Echter Debian-13-VM-Test** (QEMU, kein Mock): Raves Installer aus dem
   gepinnten Release installiert, dann Reboot der VM. Danach:
   `rave`, `dovecot`, `tika` **enabled** und **active**, Health
