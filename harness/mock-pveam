@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# pveam-Mock: Template-Liste + Download in den Mock-State.
+set -u
+echo "pveam $*" >>"${HARNESS_STATE:?}/calls.log"
+mkdir -p "${HARNESS_STATE}/templates"
+cmd="${1:-}"
+case "$cmd" in
+    update) exit 0 ;;
+    available)
+        if [[ -f "${HARNESS_STATE}/only_arm64" ]]; then
+            echo "system debian-13-standard_13.1-2_arm64.tar.zst"
+        else
+            echo "system          debian-12-standard_12.7-1_amd64.tar.zst"
+            echo "system          debian-13-standard_13.1-2_amd64.tar.zst"
+            echo "system debian-13-standard_13.1-2_arm64.tar.zst"
+        fi
+        exit 0 ;;
+    list)
+        for t in "${HARNESS_STATE}"/templates/*; do [[ -e "$t" ]] && echo "$1:$(basename "$t")"; done
+        exit 0 ;;
+    download)
+        # pveam download <storage> <template>
+        tpl="${3:-}"
+        [[ -f "${HARNESS_STATE}/download_fail" ]] && { echo "download error: 500 no space left" >&2; exit 1; }
+        : >"${HARNESS_STATE}/templates/$tpl"
+        echo "downloaded $tpl"
+        exit 0 ;;
+esac
+exit 0

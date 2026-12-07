@@ -1,0 +1,40 @@
+[Unit]
+Description=Rave Control (Status- und Verwaltungs-Dashboard für Rave)
+Documentation=https://github.com/HatchetMan111/Rave-Proxmox
+After=network-online.target rave.service dovecot.service
+Wants=network-online.target
+# Rave darf auch mal nicht laufen – das Dashboard zeigt dann den Fehler an.
+
+[Service]
+Type=simple
+User=ravecontrol
+Group=ravecontrol
+EnvironmentFile=/etc/rave-control/control.env
+ExecStart=/usr/bin/python3 /opt/rave-control/server.py
+WorkingDirectory=/opt/rave-control
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+# Sandbox – bewusst NICHT strenger als hier. In Debian 13 (VM) empirisch
+# geprüft; diese Optionen machen den einen privilegierten Pfad kaputt:
+#   NoNewPrivileges=yes    → sudo kann setuid nicht nutzen ("If sudo is
+#                            running in a container …")
+#   CapabilityBoundingSet= → "unable to change to root gid"
+#   RestrictSUIDSGID=yes   → dito
+# Das Dashboard braucht genau einen privilegierten Weg: die eng gefasste
+# sudo-Regel in /etc/sudoers.d/rave-control. Zugangskontrolle ist der
+# Bearer-Token, nicht diese Sandbox.
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

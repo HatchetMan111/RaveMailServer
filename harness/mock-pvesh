@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# pvesh-Mock: nächste freie VMID
+set -u
+echo "pvesh $*" >>"${HARNESS_STATE:?}/calls.log"
+case "${1:-} ${2:-}" in
+    "get /cluster/nextid") cat "${HARNESS_STATE}/nextid" 2>/dev/null || echo 100 ;;
+    *) exit 0 ;;
+esac

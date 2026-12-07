@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# pvesm-Mock: Storage-Status für die automatische Storage-Wahl.
+# Der Zustand kommt aus $HARNESS_STATE/storages (eine Zeile je Storage:
+# "name type status total free"), auf Wunsch ohne den Thin-Pool.
+set -u
+echo "pvesm $*" >>"${HARNESS_STATE:?}/calls.log"
+content=""
+while [[ $# -gt 0 ]]; do
+    [[ "$1" == "--content" ]] && content="${2:-}"
+    shift
+done
+printf 'Name             Type     Status           Total (KiB)      Used (KiB) Available (KiB)\n'
+while read -r name type status total free; do
+    [[ -z "${name:-}" ]] && continue
+    [[ -f "${HARNESS_STATE}/no_thin" && "$type" == "lvmthin" ]] && continue
+    # Content-Filter grob nachbilden: dir/local kann rootdir+vztmpl, lvmthin nur rootdir
+    case "$content" in
+        vztmpl) [[ "$type" == "lvmthin" || "$type" == "lvm" ]] && continue ;;
+        rootdir) [[ "$type" == "dir" && "$name" == "local-templates" ]] && continue ;;
+    esac
+    printf '%-16s %-8s %-10s %12s %14s %14s\n' "$name" "$type" "$status" "$total" "$((total / 2))" "$free"
+done <"${HARNESS_STATE}/storages"

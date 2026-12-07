@@ -1,0 +1,2 @@
+# dist wird ausgeliefert, nicht als Diff angezeigt
+control/dist/** linguist-generated=true

@@ -1,0 +1,9 @@
+# Herkunft des Payloads (Raves Docker-freier Debian-Stack)
+UPSTREAM=henrikekblad/rave
+TAG=v0.7.0
+PATH_IN_REPO=deploy/lxc
+FILES=install.sh rave-admin
+# SHA-256 geprüft, bevor irgendetwas im Container läuft:
+#   sha256sum -c deploy/payload/SHA256SUMS
+# Neue Upstream-Version? TAG + beide Hashes hier und in install/rave.sh
+# (RAVE_VERSION) anheben, dann `bash harness/run.sh` und Proxmox-DRY_RUN.

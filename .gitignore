@@ -1,0 +1,5 @@
+# Dashboard: dist wird committet (kein Node im Container), node_modules nicht.
+control/node_modules/
+*.log
+__pycache__/
+*.pyc

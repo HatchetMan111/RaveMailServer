@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# pct-Mock für harness/run.sh: hält den Container-Zustand in $HARNESS_STATE.
+# „pct exec“ liefert die Antworten, die der Installer im echten Container
+# erwarten würde – die Installations-Logik selbst läuft ECHT.
+set -u
+HS="${HARNESS_STATE:?}"
+MKROOT="${MKROOT:?}"
+echo "pct $*" >>"$HS/calls.log"
+cmd="${1:-}"
+
+ct_field() { cat "$HS/ct_$1.$2" 2>/dev/null; }
+
+case "$cmd" in
+    list)
+        printf 'VMID       Status     Lock Name\n'
+        [[ -s "$HS/ct_list" ]] && cat "$HS/ct_list"
+        exit 0 ;;
+
+    status)
+        id="${2:-}"
+        [[ -f "$HS/ct_${id}.status" ]] || { echo "Configuration file 'nodes/pve/lxc/$id.conf' does not exist" >&2; exit 2; }
+        echo "status: $(cat "$HS/ct_${id}.status")"
+        exit 0 ;;
+
+    create)
+        id="${2:-}"
+        [[ -f "$HS/create_fail" ]] && { echo "mock: create fehlgeschlagen (Storage voll)" >&2; exit 255; }
+        tmpl="${3:-}"
+        tmpl_base="${tmpl##*/}"
+        [[ -f "$HS/templates/$tmpl_base" ]] || { echo "mock: Template $tmpl_base nicht vorhanden" >&2; exit 2; }
+        hostname="ct-$id"; prev=""
+        for a in "$@"; do [[ "$prev" == "--hostname" ]] && hostname="$a"; prev="$a"; done
+        { echo "TEMPLATE=$tmpl"; printf 'ARGS=%s\n' "$*"; } >"$HS/ct_${id}.create"
+        echo "$hostname" >"$HS/ct_${id}.hostname"
+        if [[ -f "$HS/create_spawn_fail" ]]; then
+            # Proxmox meldet Erfolg, der Container startet aber nicht (Arch-Falle).
+            echo "$id stopped $hostname" >>"$HS/ct_list"
+            echo stopped >"$HS/ct_${id}.status"
+            exit 0
+        fi
+        echo "$id running $hostname" >>"$HS/ct_list"
+        echo running >"$HS/ct_${id}.status"
+        exit 0 ;;
+
+    start)
+        id="${2:-}"
+        [[ -f "$HS/ct_${id}.status" ]] || { echo "mock: CT $id unbekannt" >&2; exit 2; }
+        if [[ -f "$HS/create_spawn_fail" ]]; then
+            echo "sync_wait: 34 An error occurred in another process (expected sequence number 7)" >&2
+            echo '__lxc_start: 2127 Failed to spawn container "'"$id"'"' >&2
+            exit 1
+        fi
+        echo running >"$HS/ct_${id}.status"
+        sed -i "s|^$id .*|$id running $(ct_field "$id" hostname || echo ct-$id)|" "$HS/ct_list"
+        exit 0 ;;
+
+    stop)
+        id="${2:-}"
+        [[ -f "$HS/ct_${id}.status" ]] || exit 2
+        echo stopped >"$HS/ct_${id}.status"
+        sed -i "s|^$id .*|$id stopped $(ct_field "$id" hostname || echo ct-$id)|" "$HS/ct_list"
+        exit 0 ;;
+
+    destroy)
+        id="${2:-}"
+        grep -qE "^$id " "$HS/calls.log" >/dev/null 2>&1 || true
+        sed -i "/^$id /d" "$HS/ct_list"
+        rm -f "$HS/ct_${id}".status "$HS/ct_${id}".create "$HS/ct_${id}".hostname
+        exit 0 ;;
+
+    push)
+        # pct push <id> <src> <dst> [--perms …]
+        id="$2"; src="$3"; dst="$4"
+        [[ -f "$src" ]] || { echo "mock: Quelle $src fehlt" >&2; exit 2; }
+        if [[ -f "$HS/push_fail" ]]; then echo "mock: push fehlgeschlagen" >&2; exit 255; fi
+        mkdir -p "$MKROOT$(dirname "$dst")"
+        cp "$src" "$MKROOT$dst"
+        echo "pushed $dst" >>"$HS/calls.log"
+        exit 0 ;;
+
+    exec)
+        shift 2  # exec <id>
+        [[ "${1:-}" == "--" ]] && shift
+        # Zählender Fehlerhebel: fail_exec_at=N lässt den N-ten exec scheitern.
+        if [[ -f "$HS/exec_count" ]]; then n=$(cat "$HS/exec_count"); else n=0; fi
+        n=$((n + 1)); echo "$n" >"$HS/exec_count"
+        if [[ -f "$HS/fail_exec_at" && "$n" == "$(cat "$HS/fail_exec_at")" ]]; then
+            echo "mock: exec schlug fehl (Hebel fail_exec_at)" >&2
+            exit 1
+        fi
+        joined="$*"
+        case "$joined" in
+            true) exit 0 ;;
+            *"getent hosts"*) exit 0 ;;
+            *"ip -4 -o addr"*) echo "2: eth0    inet ${CT_IP:-10.0.0.5}/24 brd 10.0.0.255 scope global eth0"; exit 0 ;;
+            *"/api/health"*)
+                # Rave-Port aus der Umgebung des Aufrufs (RAVE_PORT/UI_PORT
+                # sind dem Mock nicht bekannt) – deshalb: Control-Health ist
+                # der Aufruf auf den *Dashboard*-Port; der Installer fragt Rave
+                # auf 127.0.0.1:<UI_PORT> und Control auf <CONTROL_PORT>.
+                # Unterscheidung über den Hebel-Namen, gesetzt vom Harness.
+                if [[ -f "$HS/any_health_down" ]]; then
+                    echo "curl: (7) Failed to connect" >&2; exit 7
+                fi
+                if [[ -f "$HS/health_down" && "$joined" == *":3001/api/health"* ]]; then
+                    echo "curl: (7) Failed to connect" >&2; exit 7
+                fi
+                if [[ -f "$HS/control_health_down" && "$joined" == *":3002/api/health"* ]]; then
+                    echo "curl: (7) Failed to connect" >&2; exit 7
+                fi
+                echo '{"status":"ok","capabilities":["pgp"]}'; exit 0 ;;
+            *"-o /dev/null -w"*) echo 200; exit 0 ;;
+            *"sha256sum -c"*) [[ -f "$HS/checksum_fail" ]] && { echo "install.sh: FEHLSCHLAG" >&2; exit 1; }; echo "install.sh: OK"; echo "rave-admin: OK"; exit 0 ;;
+            *"bash /root/rave-payload/install.sh"*)
+                if [[ -f "$HS/payload_fail" ]]; then
+                    echo "==> Installing packages" >&2
+                    echo " ✗  no such package(s): dovecot-core (APT kaputt)" >&2
+                    exit 1
+                fi
+                echo "Rave is installed."
+                echo "Rave 0.7.0 answers on 0.0.0.0:3001"
+                exit 0 ;;
+            *"rave-admin adduser"*) exit 0 ;;
+            *"systemctl is-active"*)
+                # unit-Name ist das letzte Argument
+                unit="${!#}"
+                [[ -f "$HS/down_$unit" ]] && exit 3
+                exit 0 ;;
+            *"systemctl restart"*) exit 0 ;;
+            *"installed"*) exit 0 ;;
+            *) exit 0 ;;
+        esac ;;
+    *)
+        exit 0 ;;
+esac

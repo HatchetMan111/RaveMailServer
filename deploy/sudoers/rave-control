@@ -1,0 +1,17 @@
+# Rave Control darf genau diese Befehle ohne Passwort ausführen – nicht mehr.
+# Installiert von install/rave.sh als /etc/sudoers.d/rave-control (0440,
+# geprüft mit visudo -c). Der Dienst läuft als ravecontrol, nie als root.
+#
+# Lesend:
+ravecontrol ALL=(root) NOPASSWD: /usr/sbin/rave-admin list
+ravecontrol ALL=(root) NOPASSWD: /usr/sbin/rave-admin admin
+# Schreibend (bewusst eng):
+ravecontrol ALL=(root) NOPASSWD: /usr/sbin/rave-admin adduser --password-stdin --no-restart *, /usr/sbin/rave-admin adduser --password-stdin --no-restart --admin *
+ravecontrol ALL=(root) NOPASSWD: /usr/sbin/rave-admin update
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/systemctl restart rave
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/systemctl restart dovecot
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/systemctl restart tika
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/journalctl -u rave *
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/journalctl -u dovecot *
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/journalctl -u tika *
+ravecontrol ALL=(root) NOPASSWD: /usr/bin/journalctl -u rave-control *

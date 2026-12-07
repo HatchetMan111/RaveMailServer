@@ -1,0 +1,64 @@
+# Rave-Webmail – systemd-Unit für den Betrieb ohne Docker.
+#
+# WICHTIG: Diese Datei ist die Referenz/Quelle dieses Repos. Raves eigener
+# Installer (deploy/lxc/install.sh, gepinnt auf v0.7.0) schreibt die Unit
+# selbst nach /etc/systemd/system/rave.service – mit denselben Kernwerten
+# (User rave, EnvironmentFile /etc/rave/rave.env, Restart, After=network-online,
+# Sandboxing). Sie wird hier NICHT installiert; install/rave.sh prüft nach der
+# Installation, dass die vom Upstream-Installer erzeugte Unit aktiv und
+# enabled ist. Wer Rave ohne unseren Installer betreibt, kann diese Datei
+# unverändert als /etc/systemd/system/rave.service nutzen (Pfade/User wie in
+# deploy/lxc/README.md beschrieben anlegen).
+[Unit]
+Description=Rave webmail
+Documentation=https://github.com/henrikekblad/rave
+After=network-online.target dovecot.service tika.service
+Wants=network-online.target dovecot.service
+
+[Service]
+Type=simple
+User=rave
+Group=rave
+SupplementaryGroups=vmail
+EnvironmentFile=/etc/rave/rave.env
+ExecStart=/opt/rave/current/bin/rav-email-server
+WorkingDirectory=/var/lib/rave
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+MemoryHigh=1G
+MemoryMax=1536M
+TasksMax=1024
+LimitNOFILE=65536
+
+# Schreibt nur seine Daten und die Benutzerliste; liest Mail über die
+# vmail-Gruppe (Administration → Export), schreibt sie nie.
+ReadWritePaths=/var/lib/rave /etc/dovecot/auth
+ReadOnlyPaths=/srv/vmail
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
