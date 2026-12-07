@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  🧪 Rave-Proxmox – Mock-Harness
+#  🧪 RaveMailServer – Mock-Harness
 #  Testet install/rave.sh gegen eine gemockte Proxmox-Umgebung:
 #   - `unshare -rm` + `setpriv` mappt den Harness-User auf root (EUID-Prüfung)
 #   - pct/pvesh/pvesm/pveam/pveversion/curl sind Mocks (Fakebin)
@@ -142,7 +142,7 @@ run_case() {
 }
 
 # ══════════════════════════ Cases ═══════════════════════════════════════════
-echo "🧪 Rave-Proxmox Harness ($(basename "$SCRIPT"))"
+echo "🧪 RaveMailServer Harness ($(basename "$SCRIPT"))"
 
 t "Hilfe"
 reset_state

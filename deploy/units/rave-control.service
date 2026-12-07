@@ -1,6 +1,6 @@
 [Unit]
 Description=Rave Control (Status- und Verwaltungs-Dashboard für Rave)
-Documentation=https://github.com/HatchetMan111/Rave-Proxmox
+Documentation=https://github.com/HatchetMan111/RaveMailServer
 After=network-online.target rave.service dovecot.service
 Wants=network-online.target
 # Rave darf auch mal nicht laufen – das Dashboard zeigt dann den Fehler an.

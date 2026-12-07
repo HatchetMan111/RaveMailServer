@@ -1,4 +1,4 @@
-# 📮 Rave-Proxmox
+# 📮 RaveMailServer
 
 Ein-Klick-Installer für [Rave](https://github.com/henrikekblad/rave) (MIT) auf
 Proxmox VE – im Stil der [Proxmox VE Community Scripts](https://community-scripts.github.io/ProxmoxVE).
@@ -20,7 +20,7 @@ Anhangssuche) plus ein eigenes **React/Vite-Dashboard „Rave Control"**
 Auf dem Proxmox-Host als root:
 
 ```bash
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/Rave-Proxmox/main/install/rave.sh)"
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)"
 ```
 
 Danach ist Rave erreichbar unter **`http://<CT-IP>:3001`**, das Dashboard unter

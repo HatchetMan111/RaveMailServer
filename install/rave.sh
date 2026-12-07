@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  📮 Rave – One-Click-Installer (Proxmox VE)
-#  https://github.com/HatchetMan111/Rave-Proxmox
+#  https://github.com/HatchetMan111/RaveMailServer
 #
 #  Erstellt einen unprivilegierten LXC-Container und installiert darin Rave
 #  (https://github.com/henrikekblad/rave, MIT): selbst gehostetes Webmail für
@@ -19,7 +19,7 @@
 #  Dienste, Benutzer, Update, Backup, Logs.
 #
 #  Installation (auf dem Proxmox-Host als root):
-#    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/Rave-Proxmox/main/install/rave.sh)"
+#    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)"
 #
 #  Mit Optionen (direkt hinter dem schließenden Anführungszeichen):
 #    ... " --id 215 --domain mail.example.com --https proxy
@@ -37,7 +37,7 @@ APP_NAME="rave"
 UPSTREAM_OWNER="henrikekblad"
 UPSTREAM_REPO="rave"
 REPO_OWNER="HatchetMan111"
-REPO_NAME="Rave-Proxmox"
+REPO_NAME="RaveMailServer"
 REPO_REF="main"             # Ref für Dashboard/Units (Payload kommt vom Release-Tag)
 PAYLOAD_TAG="v${RAVE_VERSION:-0.7.0}"   # Release-Tag, aus dem Raves Installer kommt
 CONTROL_TOKEN=""            # wird beim Anlegen erzeugt/gelesen
@@ -80,7 +80,7 @@ WORK_DIR=""                 # mktemp -d in main(); wird beim Exit entfernt
 LOG_FILE="/tmp/${APP_NAME}-installer-$(date +%Y%m%d-%H%M%S).log"
 # Der fertige Einzeiler für Hinweise/Fehlerausgaben – exakt kopierbar.
 # shellcheck disable=SC2016  # Absicht: Literal, das ausgegeben wird
-ONE_LINER='bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/Rave-Proxmox/main/install/rave.sh)"'
+ONE_LINER='bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/RaveMailServer/main/install/rave.sh)"'
 
 # ── Farben & Logging ───────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
