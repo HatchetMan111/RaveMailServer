@@ -188,7 +188,8 @@ deploy/payload/SHA256SUMS       Gepinnte Prüfsummen von Raves Installer (v0.7.0
 deploy/units/                   systemd-Units (Rave-Referenz + Rave Control)
 deploy/rave-control/server.py   Dashboard-API (Python-Stdlib, kein pip)
 deploy/sudoers/rave-control     Eng gefasste Rechte für das Dashboard
-control/                        React/Vite-Dashboard (dist committed, kein Node im CT)
+control/                        React/Vite-Dashboard (dist + dist.tar.gz committed,
+                                Einzeiler lädt die Tarball, Checkout nutzt dist/)
 harness/run.sh                  Mock-Harness (22 Fälle, 92 Assertions)
 ```
 
